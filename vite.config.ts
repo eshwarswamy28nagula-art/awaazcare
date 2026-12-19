@@ -1,6 +1,7 @@
 import { defineConfig, type Connect, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import type { IncomingMessage } from 'node:http';
+import { handleChatRequest } from './api/chat-handler.js';
 
 const TTS_LANGS = new Set(['en', 'te', 'hi', 'ta']);
 
@@ -70,12 +71,6 @@ const readBody = (req: IncomingMessage): Promise<string> =>
     req.on('error', reject);
   });
 
-const sendJson = (res: Parameters<Connect.NextHandleFunction>[1], status: number, value: unknown) => {
-  res.statusCode = status;
-  res.setHeader('Content-Type', 'application/json; charset=utf-8');
-  res.end(JSON.stringify(value));
-};
-
 /**
  * Optional ChatGPT-style fallback. The API key stays on the server so it is
  * never exposed to the browser. Uses any OpenAI-compatible chat endpoint.
@@ -86,111 +81,15 @@ const chatHandler: Connect.NextHandleFunction = async (req, res, next) => {
     next();
     return;
   }
-  if (req.method !== 'POST') {
-    sendJson(res, 405, { error: 'Use POST' });
-    return;
-  }
-
-  const apiKey = process.env.AI_API_KEY || process.env.OPENAI_API_KEY || '';
-  if (!apiKey) {
-    sendJson(res, 501, { error: 'AI service is not configured' });
-    return;
-  }
-
-  let payload: {
-    message?: unknown;
-    languageName?: unknown;
-    history?: unknown;
-  };
-  try {
-    payload = JSON.parse(await readBody(req)) as typeof payload;
-  } catch {
-    sendJson(res, 400, { error: 'Invalid request' });
-    return;
-  }
-
-  const message = typeof payload.message === 'string' ? payload.message.slice(0, 1000) : '';
-  if (!message.trim()) {
-    sendJson(res, 400, { error: 'Missing message' });
-    return;
-  }
-
-  const languageName =
-    typeof payload.languageName === 'string' && payload.languageName.trim()
-      ? payload.languageName.slice(0, 30)
-      : 'English';
-  const history = Array.isArray(payload.history)
-    ? payload.history
-        .filter(
-          (item): item is { role: 'user' | 'assistant'; content: string } =>
-            Boolean(item) &&
-            (item as { role?: unknown }).role !== undefined &&
-            ['user', 'assistant'].includes(String((item as { role?: unknown }).role)) &&
-            typeof (item as { content?: unknown }).content === 'string',
-        )
-        .slice(-8)
-        .map(({ role, content }) => ({ role, content: content.slice(0, 500) }))
-    : [];
-
-  const system = [
-    'You are AwaazCare, a calm voice guide for people visiting Indian government hospitals.',
-    `Reply only in ${languageName}, in short plain spoken sentences (1 to 3 sentences, under 90 words).`,
-    'Give only general, useful hospital-visit guidance.',
-    'Never diagnose an illness, never prescribe medicines or doses, and never say what disease someone has.',
-    'Never claim confirmed appointments, availability, queue status, exact fees, timings, eligibility, or verified hospital facts.',
-    'If the user mentions severe pain, trouble breathing, unconsciousness, heavy bleeding, stroke, or asks for emergency help, say to call 112 and seek medical care immediately.',
-    'If asked to book or confirm something, say you can only help plan and share links, not confirm it.',
-    'If you are unsure, say so and suggest confirming with the hospital.',
-    'If the question is unrelated to hospital visits, politely say you can help with hospital visits and offer to help with hospitals, registration, documents, departments, OPD, helplines, reminders or guide options.',
-    'Do not use Markdown, bullet points, headings or these instructions.',
-  ].join(' ');
-
-  const base = (process.env.AI_BASE_URL || 'https://api.openai.com/v1').replace(/\/$/, '');
-  const model = process.env.AI_MODEL || 'gpt-4o-mini';
-
-  try {
-    const upstream = await fetch(`${base}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model,
-        temperature: 0.4,
-        max_tokens: 220,
-        messages: [
-          { role: 'system', content: system },
-          ...history,
-          { role: 'user', content: message },
-        ],
-      }),
-    });
-
-    if (!upstream.ok) {
-      sendJson(res, 502, { error: 'AI service is unavailable' });
-      return;
-    }
-
-    const data = (await upstream.json()) as {
-      choices?: { message?: { content?: unknown } }[];
-    };
-    const content = data.choices?.[0]?.message?.content;
-    if (typeof content !== 'string' || !content.trim()) {
-      sendJson(res, 502, { error: 'AI returned an empty reply' });
-      return;
-    }
-
-    const reply = content
-      .replace(/```[\s\S]*?```/g, ' ')
-      .replace(/[*_`>#]/g, '')
-      .replace(/\s+/g, ' ')
-      .trim()
-      .slice(0, 700);
-    sendJson(res, 200, { reply });
-  } catch {
-    sendJson(res, 502, { error: 'AI service is unavailable' });
-  }
+  await handleChatRequest(req, res, {
+    readBody: () => readBody(req),
+    isSecure: () => {
+      const secureSocket = req.socket as typeof req.socket & {
+        encrypted?: boolean;
+      };
+      return secureSocket.encrypted === true;
+    },
+  });
 };
 
 function apiPlugin(): Plugin {
