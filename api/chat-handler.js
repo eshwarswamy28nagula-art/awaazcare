@@ -2,12 +2,14 @@ import { randomUUID } from 'node:crypto';
 import { HindsightClient } from '@vectorize-io/hindsight-client';
 import {
   buildMemoryContext,
+  filterTextForMemory,
   filterConversationForMemory,
   sanitizeRecalledMemory,
 } from './privacy.js';
 
 const SESSION_COOKIE = 'awaazcare_session';
 const SESSION_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const HINDSIGHT_RECALL_TIMEOUT_MS = 2500;
 
 const getSessionId = (req) => {
   const cookieHeader = req.headers?.cookie || '';
@@ -86,12 +88,29 @@ export async function handleChatRequest(req, res, options) {
       : null;
 
   let memoryContext = '';
-  if (hindsight) {
+  const recallQuery = filterTextForMemory(message, 1000);
+  const usefulRecallQuery = recallQuery
+    .replace(/\[REDACTED_[A-Z]+\]/g, '')
+    .trim();
+
+  if (hindsight && usefulRecallQuery) {
+    const recallController = new AbortController();
+    let recallTimeout;
+    const recallTimeoutPromise = new Promise((_, reject) => {
+      recallTimeout = setTimeout(() => {
+        recallController.abort();
+        reject(new Error('Hindsight recall timed out'));
+      }, HINDSIGHT_RECALL_TIMEOUT_MS);
+    });
     try {
-      const memories = await hindsight.recall(hindsightBankId, message, {
-        budget: 'low',
-        maxTokens: 600,
-      });
+      const memories = await Promise.race([
+        hindsight.recall(hindsightBankId, recallQuery, {
+          budget: 'low',
+          maxTokens: 600,
+          signal: recallController.signal,
+        }),
+        recallTimeoutPromise,
+      ]);
       const facts = (memories.results ?? [])
         .map((result) => sanitizeRecalledMemory(result.text))
         .filter(Boolean)
@@ -101,6 +120,8 @@ export async function handleChatRequest(req, res, options) {
       }
     } catch {
       memoryContext = '';
+    } finally {
+      clearTimeout(recallTimeout);
     }
   }
 

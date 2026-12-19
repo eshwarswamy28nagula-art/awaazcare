@@ -58,7 +58,7 @@ const createChatResponse = () => ({
   },
 });
 
-const runChatRequest = async (cookie) => {
+const runChatRequest = async (cookie, message = 'What documents should I bring?') => {
   const response = createChatResponse();
   await handleChatRequest(
     {
@@ -67,7 +67,7 @@ const runChatRequest = async (cookie) => {
     },
     response,
     {
-      readBody: async () => ({ message: 'What documents should I bring?' }),
+      readBody: async () => ({ message }),
       isSecure: () => false,
     },
   );
@@ -193,6 +193,88 @@ test('uses recalled Hindsight context and retains filtered conversations', async
   });
 });
 
+test('sends only privacy-filtered user text to Hindsight recall', async () => {
+  const message = 'My email is person@example.com and phone is 9876543210. What documents should I bring?';
+  let recallQuery;
+
+  await withChatHarness(async (request) => {
+    const url = new URL(request.url);
+    if (url.hostname === 'hindsight.test' && url.pathname.endsWith('/memories/recall')) {
+      recallQuery = (await request.json()).query;
+      return Response.json({ results: [] });
+    }
+    if (url.hostname === 'hindsight.test') return Response.json({ success: true });
+    if (url.hostname === 'ai.test') {
+      return Response.json({ choices: [{ message: { content: 'Bring your available records.' } }] });
+    }
+    throw new Error('Unexpected outbound request');
+  }, async () => {
+    const response = await runChatRequest(
+      'awaazcare_session=11111111-1111-4111-8111-111111111111',
+      message,
+    );
+
+    assert.equal(response.statusCode, 200);
+    assert.equal(recallQuery, filterTextForMemory(message, 1000));
+    assert.doesNotMatch(recallQuery, /person@example\.com/);
+    assert.doesNotMatch(recallQuery, /9876543210/);
+  });
+});
+
+test('skips Hindsight recall when the filtered query contains no useful text', async () => {
+  let recallCount = 0;
+  let aiRequestCount = 0;
+
+  await withChatHarness(async (request) => {
+    const url = new URL(request.url);
+    if (url.hostname === 'hindsight.test' && url.pathname.endsWith('/memories/recall')) {
+      recallCount += 1;
+      return Response.json({ results: [] });
+    }
+    if (url.hostname === 'hindsight.test') return Response.json({ success: true });
+    if (url.hostname === 'ai.test') {
+      aiRequestCount += 1;
+      return Response.json({ choices: [{ message: { content: 'I can help with hospital visits.' } }] });
+    }
+    throw new Error('Unexpected outbound request');
+  }, async () => {
+    const response = await runChatRequest(
+      'awaazcare_session=11111111-1111-4111-8111-111111111111',
+      'person@example.com 9876543210',
+    );
+
+    assert.equal(response.statusCode, 200);
+    assert.equal(recallCount, 0);
+    assert.equal(aiRequestCount, 1);
+  });
+});
+
+test('still recalls memory for an ordinary non-sensitive question', async () => {
+  let recallQuery;
+
+  await withChatHarness(async (request) => {
+    const url = new URL(request.url);
+    if (url.hostname === 'hindsight.test' && url.pathname.endsWith('/memories/recall')) {
+      recallQuery = (await request.json()).query;
+      return Response.json({ results: [] });
+    }
+    if (url.hostname === 'hindsight.test') return Response.json({ success: true });
+    if (url.hostname === 'ai.test') {
+      return Response.json({ choices: [{ message: { content: 'Bring your available records.' } }] });
+    }
+    throw new Error('Unexpected outbound request');
+  }, async () => {
+    const message = 'What documents should I bring?';
+    const response = await runChatRequest(
+      'awaazcare_session=11111111-1111-4111-8111-111111111111',
+      message,
+    );
+
+    assert.equal(response.statusCode, 200);
+    assert.equal(recallQuery, message);
+  });
+});
+
 test('continues the chat when Hindsight recall fails', async () => {
   await withChatHarness(async (request) => {
     const url = new URL(request.url);
@@ -205,6 +287,37 @@ test('continues the chat when Hindsight recall fails', async () => {
     throw new Error('Unexpected outbound request');
   }, async () => {
     const response = await runChatRequest('awaazcare_session=11111111-1111-4111-8111-111111111111');
+    assert.equal(response.statusCode, 200);
+    assert.deepEqual(JSON.parse(response.body), { reply: 'Bring your available records.' });
+  });
+});
+
+test('aborts a stalled Hindsight recall and continues the chat', async () => {
+  let recallAborted = false;
+  await withChatHarness(async (request) => {
+    const url = new URL(request.url);
+    if (url.hostname === 'hindsight.test' && url.pathname.endsWith('/memories/recall')) {
+      return new Promise((resolve, reject) => {
+        const abort = () => {
+          recallAborted = true;
+          reject(request.signal.reason);
+        };
+        if (request.signal.aborted) {
+          abort();
+          return;
+        }
+        request.signal.addEventListener('abort', abort, { once: true });
+      });
+    }
+    if (url.hostname === 'hindsight.test') return Response.json({ success: true });
+    if (url.hostname === 'ai.test') {
+      return Response.json({ choices: [{ message: { content: 'Bring your available records.' } }] });
+    }
+    throw new Error('Unexpected outbound request');
+  }, async () => {
+    const response = await runChatRequest('awaazcare_session=11111111-1111-4111-8111-111111111111');
+
+    assert.equal(recallAborted, true);
     assert.equal(response.statusCode, 200);
     assert.deepEqual(JSON.parse(response.body), { reply: 'Bring your available records.' });
   });
